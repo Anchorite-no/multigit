@@ -2,9 +2,10 @@
 // MCP 入口，给 Agent 用。标准输入输出上按行收发 JSON-RPC，不依赖任何第三方库。
 //
 // 一个进程不一定只对应一个 session：Codex 每个 session 起一个进程，Claude Code 的主会话和它的子代理
-// 却共用同一个进程。真实项目里曾经因为「谁最后调用 status 就绑定给谁」，主会话的提交记到了子代理名下，
-// 子代理的 restore 冲掉了别人的成果。所以每个工具都能写 workspace；同一个进程里用过两个以上的工作副本之后，
-// 不写 workspace 的调用会报错，而不是猜一个。
+// 却共用同一个进程，调用里也没有能分出是谁的信息（2026-12-10 实测，_meta 只有 toolUseId）。
+// 0.1「谁最后调用 status 就绑定给谁」，主会话的提交记到了子代理名下，子代理的 restore 冲掉了别人的成果。
+// 现在不写 workspace 的调用一律算这个进程第一个用上的工作副本（主会话开工先调 status，就是它的），
+// 别人的 status 不会把它换走；子代理每次调用写自己的 workspace。主会话和单独的 session 什么都不用写。
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -59,76 +60,77 @@ async function refreshRoots() {
   if (!rootsSettled) settleRoots();
 }
 
-// multigit 常被注册成全局 MCP，对没有仓库的项目也会起。那里不能说「不要用 git」，只说什么时候才用这些工具
+// multigit 常被注册成全局 MCP，对没有仓库的项目也会起。那里不能说「不要用 git」，只说什么时候才用这些工具。
+// 每个 session 开头都会读这几行，只写平时要用的；别的（多个仓库、子代理、存档、挑块合）在用到时由回复说明
 const INSTRUCTIONS = [
   '本项目的版本由 multigit 管理，它是精确到文件级的 git。不要对这些文件使用 git 命令。',
   '开始工作前调用 status：它会告诉你自己的源码目录，只在那个目录里改源码。',
-  '你是子代理，或者和别的 session 共用这个 MCP 服务（Claude Code 的子代理和主会话共用一个）时，每次调用都写上自己的 workspace。',
-  '一个改动做完后调用 commit，写一句改了什么、为什么。不写 files 时提交改过的已有文件；新文件要在 files 里写明（可以写目录）。',
-  '笔记、脚本这类全项目共用的文件直接改，commit 时写明文件名。',
-  '想留住测过的那一版再试别的改法，用 commit 的 save 存档（只给自己，不排队），试坏了 restore 回存档。',
-  '想用别人的成果，或者准备修改大家都在改的文件之前，调用 sync。commit 或 sync 报告冲突时，文件里有标准冲突标记，解决后再 commit。',
-  '打开的目录下一层有几个仓库时（比如比赛目录下每道题一个），第一次调用写 project。',
+  '一个改动做完后调用 commit，写一句改了什么、为什么。',
+  '想用别人的成果，或者准备修改大家都在改的文件之前，调用 sync。',
+  'commit 或 sync 报告冲突时，文件里有标准冲突标记，解决后再 commit。',
 ].join('\n');
 const INSTRUCTIONS_NO_REPO = '只有项目里有 .multigit 目录时才使用 multigit 的工具；没有就忽略它们，照常用 git。';
 
 const str = { type: 'string' };
 const files = { type: 'array', items: str, description: '文件或目录。相对你的源码目录、相对项目根目录或绝对路径都可以' };
-const common = {
-  workspace: { ...str, description: '你的工作副本名。子代理每次调用都要写；只有你一个 session 用这个 MCP 服务时可以不写' },
-  project: { ...str, description: '仓库在打开的目录下一层时（比如比赛目录下每道题一个），写那个子目录名或绝对路径' },
-};
-const schema = (props = {}, required) => ({ type: 'object', properties: { ...props, ...common }, ...(required ? { required } : {}) });
+// 只有 Claude Code 的子代理要写：它和主会话共用一个 MCP 服务
+const workspace = { ...str, description: '子代理才写：自己的工作副本名，每次调用都写。主会话和单独的 session 不写' };
+const schema = (props, required) => ({ type: 'object', properties: { ...props, workspace }, ...(required ? { required } : {}) });
 
 const TOOLS = [
   {
     name: 'status',
-    description: '我的源码目录在哪；我改了哪些文件；主线上有什么新东西。主 session 还能看到各 session 排着等合并的提交。开始工作前先调用一次；写一个还不存在的 workspace 名字就按这个名字新建。',
-    inputSchema: schema({
-      role: { type: 'string', enum: ['main', 'worker'], description: '你是负责合并的主 session 时写 main' },
-      unit: { ...str, description: '项目里有多个单元时，指明在哪一个里工作' },
-    }),
+    description: '我的源码目录在哪；我改了哪些文件；主线上有什么新东西。主 session 还能看到各 session 排着等合并的提交。开始工作前先调用一次。',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        workspace: { ...str, description: '接着用以前的某个工作副本，或者按这个名字新建时写。子代理写分给自己的名字。不写就是这个 session 自己的' },
+        role: { type: 'string', enum: ['main', 'worker'], description: '你是负责合并的主 session 时写 main' },
+        unit: { ...str, description: '项目里有多个单元时，指明在哪一个里工作' },
+        project: { ...str, description: '仓库在打开的目录下一层时（比如比赛目录下每道题一个），写那个子目录名。之后的调用沿用，不用再写' },
+      },
+    },
   },
   {
     name: 'commit',
-    description: '提交我改过的文件，只涉及这些文件。没有主 session 时直接进主线，同一个文件被别人改过会自动合并；有主 session 时排着等它来合。不写 files 时提交改过的已有文件，新文件要写明。写 save 时改为存档：给我源码目录里现在的全部文件存一份快照，只给自己用，不排队、不进主线。',
+    description: '提交我改过的文件，只涉及这些文件。没有主 session 时直接进主线，同一个文件被别人改过会自动合并；有主 session 时排着等它来合。',
     inputSchema: schema({
-      message: { ...str, description: '一句话：改了什么、为什么。存档时可以不写' },
-      files: { ...files, description: '只提交这些文件或目录。新文件、笔记脚本这类共用文件必须写明' },
-      save: { ...str, description: '存档名，比如 green（测过的那一版）。之后 restore 或 diff 的版本写这个名字' },
+      message: { ...str, description: '一句话：改了什么、为什么' },
+      files: { ...files, description: '只提交这些文件或目录。不写就是全部改动，新文件也算。笔记、脚本这类共用文件要写明' },
+      save: { ...str, description: '改为存档：给源码目录存一份快照，只给自己用，不排队、不进主线。写存档名，之后 restore 的 version 写这个名字回来' },
     }),
   },
   {
     name: 'merge',
-    description: '主 session 用：把排着的提交合进主线，可以只合某些文件，或只合某个 session 的。写 drop 时改为放弃这些提交，它们不再出现在待合并里。想先在自己目录里试，用 sync 的 from。',
+    description: '主 session 用：把排着的提交合进主线，可以只合某些文件，或只合某个 session 的。',
     inputSchema: schema({
       files,
       from: { ...str, description: '只处理这个 session 的提交' },
-      drop: { type: 'boolean', description: '放弃而不是合并。必须同时写 from 或 files' },
+      drop: { type: 'boolean', description: '放弃这些提交而不是合并' },
     }),
   },
   {
     name: 'sync',
-    description: '把主线上的新版本合进我的工作副本，我没提交的改动会保留。写 from 时改为拿某个 session 还没合进主线的改动，只带它自己改的部分；再写 hunks 时只拿其中几块（块号看 diff(文件, to=那个 session)），files 只写一个文件。',
+    description: '把主线上的新版本合进我的工作副本，我没提交的改动会保留。写 from 时改为拿某个 session 还没合进主线的改动。',
     inputSchema: schema({
       files,
       from: { ...str, description: '某个 session 的名字' },
-      hunks: { type: 'array', items: { type: 'number' }, description: '只拿对方对这个文件的改动里的这几块，比如 [1, 3]' },
+      hunks: { type: 'array', items: { type: 'number' }, description: '只拿 from 对一个文件的其中几块，块号看 diff(文件, to=那个 session)' },
     }),
   },
   {
     name: 'log',
-    description: '某个文件或整条主线的提交记录：版本号、谁、什么时候、说明。写 version 时看那一个版本的完整说明和全部文件。',
-    inputSchema: schema({ file: str, limit: { type: 'number', description: '最多几条，默认 10' }, version: { ...str, description: '主线版本号，比如 v12' } }),
+    description: '某个文件或整条主线的提交记录：版本号、谁、什么时候、说明。',
+    inputSchema: schema({ file: { ...str, description: '文件；写 v12 这样的版本号时看那个版本的完整说明和全部文件' }, limit: { type: 'number', description: '最多几条，默认 10' } }),
   },
   {
     name: 'diff',
-    description: '看一个文件的改动。默认是我相对上次提交或拿到的版本的改动；只写 to 为某个 session 时，看它自己对这个文件改了什么，每块编号，挑块合时用。from 和 to 可以写 base、mine（冲突前我的内容）、main、v12、某个 session 的名字、s3#4（s3 的第 4 次提交）、我的存档名或 s3/green（别人的存档）。共用文件默认和主线上的最新版本比，版本只能写 main 或 v12。',
+    description: '看一个文件的改动。默认是我相对上次提交的改动；from 和 to 可以写 base、mine（冲突前我的内容）、main、v12 或某个 session 的名字。只写 to 为某个 session 时，看它自己改了什么。',
     inputSchema: schema({ file: str, from: str, to: str }, ['file']),
   },
   {
     name: 'restore',
-    description: '把文件恢复成上次提交或拿到的内容，丢掉没提交的改动。version 写法同 diff。不写文件就是我的源码目录里全部改过的已有文件，新文件不动；version 写存档名时整个回到那份存档。共用文件要写明文件名，恢复成主线上的最新版本或 v12 这样的历史版本，误删的也能找回来。',
+    description: '把文件恢复成上次提交的内容，丢掉没提交的改动。version 写法同 diff。不写文件就是我的源码目录里全部改过的已有文件。笔记、脚本这类共用文件要写明文件名，可以恢复成主线上的版本，误删的也能找回来。',
     inputSchema: schema({ file: str, version: str }),
   },
 ];
@@ -136,10 +138,11 @@ const TOOLS = [
 const samePath = (x, y) => (process.platform === 'win32' ? x.toLowerCase() === y.toLowerCase() : x === y);
 const relUnder = (root, dir) => { const r = path.relative(root, dir); return r === '' || (!r.startsWith('..') && !path.isAbsolute(r)) ? r : null; };
 
-// 这个进程绑定的默认工作副本，以及它用过的全部工作副本（键是「仓库根、名字」）
+// 这个进程默认的工作副本（不写 workspace 的调用都算它的），以及它用过的全部工作副本（键是「仓库根、名字」）
 let bound = null;
 let boundRoot = null;
 const used = new Map();
+const others = () => used.size > 1;
 
 // 排查用：设了 MG_DEBUG_LOG 就把进程的启动和每次工具调用记到那个文件里
 function debug(event) {
@@ -150,10 +153,13 @@ function debug(event) {
 }
 debug({ event: 'start', cwd: process.cwd(), startDir });
 
-function remember(repo, ws) {
-  used.set(`${repo.root}\t${ws.name}`, ws.name);
-  if (!bound) { bound = ws.name; boundRoot = repo.root; }
+// 第一个用上的工作副本成为默认的。只有不写名字的 status 换到另一个仓库时（换一道题）默认的才跟着换：
+// 那是默认的主人自己在调用，子代理都写名字
+function remember(repo, ws, { rebind = false } = {}) {
+  used.set(`${repo.root}\t${ws.name}`, { root: repo.root, name: ws.name });
+  if (!bound || rebind) { bound = ws.name; boundRoot = repo.root; }
 }
+const isBound = (repo, ws) => ws.name === bound && samePath(repo.root, boundRoot);
 
 // 记下这个工作副本正被本进程使用。别的还活着的进程最近也在用它时，返回一句提醒
 const alive = (pid) => { try { process.kill(pid, 0); return true; } catch (e) { return e.code === 'EPERM'; } };
@@ -172,24 +178,24 @@ function claim(ws) {
 // 这次调用用哪个工作副本
 function choose(repo, name, a) {
   if (a.workspace) {
-    if (name === 'status') {
-      const r = repo.openWorkspace({ name: a.workspace, role: a.role, unit: a.unit, cwd: workDir });
-      remember(repo, r.ws);
-      return r;
+    const r = name === 'status'
+      ? repo.openWorkspace({ name: a.workspace, role: a.role, unit: a.unit, cwd: workDir })
+      : { ws: repo.loadWorkspace(a.workspace), created: false };
+    remember(repo, r.ws);
+    return r;
+  }
+  if (bound && samePath(repo.root, boundRoot)) {
+    // restore 会丢掉没提交的改动。几个工作副本共用这个服务时，子代理忘了写名字就会冲掉主会话的，所以这一个不猜
+    if (name === 'restore' && others()) {
+      const names = [...used.values()].map((u) => u.name);
+      throw new MgError(`这个 MCP 服务在给几个工作副本用（${names.join('、')}），restore 会丢掉没提交的改动，请写上 workspace 再调用。不写 workspace 的调用都算 ${bound} 的。`);
     }
-    const ws = repo.loadWorkspace(a.workspace);
-    remember(repo, ws);
-    return { ws, created: false };
+    return { ws: repo.loadWorkspace(bound), created: false };
   }
-  const names = [...used.values()];
-  if (names.length > 1) {
-    throw new MgError(`这个 MCP 服务已经被几个工作副本用过（${names.join('、')}），分不清这次是谁在调用。请在调用里写 workspace。Claude Code 的主会话和子代理共用一个 MCP 服务，各自每次都要写自己的 workspace；最早用这个服务的是 ${bound}。`);
-  }
-  if (bound && samePath(repo.root, boundRoot)) return { ws: repo.loadWorkspace(bound), created: false };
   if (name === 'status') {
     const hint = !a.role ? (process.env.MG_WORKSPACE || (repo.findWorkspaceByDir(workDir) || {}).name) : undefined;
     const r = repo.openWorkspace({ name: hint, role: a.role, unit: a.unit, cwd: workDir });
-    remember(repo, r.ws);
+    remember(repo, r.ws, { rebind: true });
     return r;
   }
   const ws = process.env.MG_WORKSPACE ? repo.loadWorkspace(process.env.MG_WORKSPACE) : repo.findWorkspaceByDir(workDir);
@@ -225,6 +231,11 @@ function pickRepo(a) {
     }
     return repoAt(dir);
   }
+  // 写了名字、这个进程用过这个名字的副本：就是那个仓库里的（子代理在另一道题里工作）
+  if (a.workspace) {
+    const seen = [...used.values()].filter((u) => u.name === a.workspace);
+    if (seen.length === 1) return repoAt(seen[0].root);
+  }
   const roots = hasRepo(startDir) ? [repoAt(startDir).root] : childRepos(startDir);
   if (!roots.length) return Repo.find(startDir); // 照常报还没有仓库
   const has = (d) => a.workspace && fs.existsSync(path.join(d, '.multigit', 'ws', `${a.workspace}.json`));
@@ -232,7 +243,7 @@ function pickRepo(a) {
     // 绑定的仓库里没有这个副本、别的仓库里恰好有：说不清是要在这里新建，还是要用那边的
     const elsewhere = roots.filter((d) => !samePath(d, boundRoot) && has(d));
     if (a.workspace && !has(boundRoot) && elsewhere.length) {
-      throw new MgError(`${path.basename(boundRoot)} 里没有工作副本 ${a.workspace}，${elsewhere.map((d) => path.basename(d)).join('、')} 里有。用那边的就写 project:"${path.basename(elsewhere[0])}"；要在 ${path.basename(boundRoot)} 里新建就写 project:"${path.basename(boundRoot)}"`);
+      throw new MgError(`${path.basename(boundRoot)} 里没有工作副本 ${a.workspace}，${elsewhere.map((d) => path.basename(d)).join('、')} 里有。用那边的就调用 status 写 project:"${path.basename(elsewhere[0])}"；要在 ${path.basename(boundRoot)} 里新建就写 project:"${path.basename(boundRoot)}"`);
     }
     return repoAt(boundRoot);
   }
@@ -257,7 +268,12 @@ function call(name, a) {
       const rel = relUnder(workDir, s.dir);
       s.relDir = rel ? rel.split(path.sep).join('/') : s.dir;
     }
-    return F.fmtStatus(s, { created });
+    const text = F.fmtStatus(s, { created });
+    // 写了名字、又不是这个进程默认的那个：多半是和主会话共用服务的子代理，告诉它之后要写名字
+    if (a.workspace && bound && !isBound(repo, ws)) {
+      return `${text}\n这个 MCP 服务不写 workspace 的调用算 ${bound} 的。你用 ${ws.name}，之后每次调用都写 workspace:"${ws.name}"。`;
+    }
+    return text;
   }
   let text;
   switch (name) {
@@ -268,9 +284,9 @@ function call(name, a) {
     case 'diff': text = F.fmtDiff(ws.diff({ file: a.file, from: a.from, to: a.to })); break;
     default: text = F.fmtRestore(ws.restore({ file: a.file, version: a.version }));
   }
-  // 每条回复都写明是哪个工作副本：几个 session 共用一个服务时，一眼能看出是不是自己的
+  // 几个工作副本共用这个服务时，回复开头写明是哪个，忘了写名字的子代理一眼能看出不是自己的
   const warn = other ? `注意：进程 ${other.pid} 也在用工作副本 ${ws.name}，一个工作副本只能给一个 session 用。\n` : '';
-  return `${warn}[${ws.name}] ${text}`;
+  return `${warn}${others() ? `[${ws.name}] ` : ''}${text}`;
 }
 
 function send(msg) {

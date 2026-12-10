@@ -1,6 +1,6 @@
 {
   "name": "multigit",
-  "version": "0.2.0",
+  "version": "0.3.0",
   "private": true,
   "description": "精确到文件级的 git：几个 Agent 在同一个项目里并行时的版本管理",
   "type": "module",

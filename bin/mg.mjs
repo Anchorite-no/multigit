@@ -28,7 +28,7 @@ const COMMANDS = {
   status: { usage: 'mg status [--json]', help: '我改了什么，主线上有什么新东西；主 session 还能看到待合并的提交。', opts: {} },
   commit: {
     usage: 'mg commit -m 说明 [文件或目录...] | mg commit --save 名字',
-    help: '提交。不写文件时提交改过的已有文件；新文件要写明。--save 改为存档：给工作副本里现在的全部文件存一份快照，只给自己用，restore --version 名字 回到这里。',
+    help: '提交。不写文件时提交全部改动，新文件也算；以点开头的新文件（.last_green 这类测评脚本的备份）要写明。--save 改为存档：给工作副本里现在的全部文件存一份快照，只给自己用，restore --version 名字 回到这里。',
     opts: { message: 1, save: 1 },
   },
   merge: { usage: 'mg merge [文件...] [--from 名字] [--drop]', help: '主 session 用：把排着的提交合进主线。--drop 改为放弃，要同时写 --from 或文件。', opts: { from: 1, drop: true } },
@@ -38,7 +38,7 @@ const COMMANDS = {
     opts: { from: 1, hunks: 1 },
   },
   pending: { usage: 'mg pending [--from 名字] [--json]', help: '全部排着等合并的提交，不分页。', opts: { from: 1 } },
-  log: { usage: 'mg log [文件] [-n 条数] [--version v12]', help: '提交记录。--version 看那一个版本的完整说明和全部文件。', opts: { limit: 1, version: 1 } },
+  log: { usage: 'mg log [文件 | v12] [-n 条数]', help: '提交记录。写 v12 这样的版本号时看那一个版本的完整说明和全部文件。', opts: { limit: 1, version: 1 } },
   diff: {
     usage: 'mg diff 文件 [--from 版本] [--to 版本]',
     help: '版本可以写 base、mine、main、v12、某个 session 的名字、s3#4 或存档名。只写 --to 某个 session 时，看它自己对这个文件改了什么，每块编号，给 sync --hunks 用。',

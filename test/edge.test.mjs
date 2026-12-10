@@ -369,7 +369,7 @@ test('没给文件名的 restore 恢复改过和删掉的文件，新文件留�
   assert.equal(read(s1, 'a.h'), 'a0\n');
   assert.equal(read(s1, 'extra.h'), 'new\n');
   const st = s1.status();
-  assert.deepEqual([st.modified, st.untracked], [[], ['extra.h']]);
+  assert.deepEqual([st.modified, st.added], [[], ['extra.h']]);
   // 写明新文件的名字时照样能把它恢复成「不存在」
   s1.restore({ file: 'extra.h' });
   assert.equal(exists(s1, 'extra.h'), false);

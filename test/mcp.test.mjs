@@ -60,6 +60,12 @@ test('MCP：两个 session 各有一个进程，各自绑定一个工作副本',
     const tools = (await a.req('tools/list', {})).result.tools;
     assert.deepEqual(tools.map((t) => t.name), ['status', 'commit', 'merge', 'sync', 'log', 'diff', 'restore']);
     for (const t of tools) assert.equal(t.inputSchema.type, 'object');
+    // 平时用到的只有 message：project、role、unit 只在 status 上，别的工具上只多一个子代理才写的 workspace
+    const props = Object.fromEntries(tools.map((t) => [t.name, Object.keys(t.inputSchema.properties).sort()]));
+    assert.deepEqual(props.status, ['project', 'role', 'unit', 'workspace']);
+    assert.deepEqual(props.commit, ['files', 'message', 'save', 'workspace']);
+    assert.deepEqual(props.log, ['file', 'limit', 'workspace']);
+    assert.ok(init.result.instructions.split('\n').length <= 5);
 
     // 还没调用 status 就提交：给出下一步该做什么
     const early = await a.tool('commit', { message: 'x' });
@@ -74,7 +80,7 @@ test('MCP：两个 session 各有一个进程，各自绑定一个工作副本',
     fs.writeFileSync(path.join(root, 'work', 's1', 'kernel.h'), TEN.replace('line2\n', 'by-s1\n'));
     fs.writeFileSync(path.join(root, 'work', 's2', 'kernel.h'), TEN.replace('line9\n', 'by-s2\n'));
     const ca = await a.tool('commit', { message: 's1 改第 2 行' });
-    assert.match(ca.text, /^\[s1\] 已提交 v2 · 1 个文件/);
+    assert.match(ca.text, /^已提交 v2 · 1 个文件/); // 一个进程只有一个工作副本时，回复不带副本名
     const cb = await b.tool('commit', { message: 's2 改第 9 行', files: ['kernel.h'] });
     assert.match(cb.text, /已与 s1 的 v2 自动合并/);
 
@@ -164,7 +170,7 @@ test('MCP：当前目录不在仓库里、客户端用 roots 报了打开的项�
     assert.match((await c.tool('status')).text, /^工作副本 s1 · 目录 work\/s1/);
     fs.writeFileSync(path.join(root, 'work', 's1', 'a.h'), 'a1\n');
     // 相对路径按换过去的项目解析，不按进程的当前目录
-    assert.match((await c.tool('commit', { message: '改 a', files: ['a.h'] })).text, /^\[s1\] 已提交 v2 · 1 个文件/);
+    assert.match((await c.tool('commit', { message: '改 a', files: ['a.h'] })).text, /^已提交 v2 · 1 个文件/);
     assert.equal(c.asks(), 2);
   } finally {
     await c.close();
@@ -224,7 +230,7 @@ test('MCP：打开的目录下一层有几个仓库时（比赛目录下每道�
     assert.doesNotMatch(again.text, /刚建好/);
     // 之后的调用不用再写 project；相对路径按仓库根目录或比赛目录都认
     fs.writeFileSync(path.join(contest, 'p1', 'work', 's1', 'a.h'), 'p1 改了\n');
-    assert.match((await a.tool('commit', { message: '改 a', files: ['p1/work/s1/a.h'] })).text, /^\[s1\] 已提交 v2 · 1 个文件/);
+    assert.match((await a.tool('commit', { message: '改 a', files: ['p1/work/s1/a.h'] })).text, /^已提交 v2 · 1 个文件/);
     assert.equal((await a.tool('log', { file: 'a.h' })).text.split('\n').length, 2);
 
     // 换到另一道题
@@ -283,7 +289,7 @@ test('MCP：打开的目录下一层有几个仓库时（比赛目录下每道�
 
 // 下面几个测试来自真实项目里出过的问题
 
-test('MCP：Claude Code 的主会话和子代理共用一个进程，不写 workspace 时不猜，写了就各用各的', async () => {
+test('MCP：Claude Code 的主会话和子代理共用一个进程，主会话什么都不用写，子代理写自己的 workspace', async () => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'mg-mcp-'));
   fs.writeFileSync(path.join(root, 'kernel.h'), TEN);
   fs.writeFileSync(path.join(root, 'NOTES.md'), 'n\n');
@@ -292,22 +298,28 @@ test('MCP：Claude Code 的主会话和子代理共用一个进程，不写 work
   try {
     await p.req('initialize', { protocolVersion: '2025-06-18', capabilities: {}, clientInfo: { name: 'claude-code', version: '0' } });
     assert.match((await p.tool('status', { role: 'main' })).text, /^工作副本 main（主 session）/);
-    // 子代理用同一个进程建自己的副本。以前这一下会把整个进程改绑到 h1 上
-    assert.match((await p.tool('status', { workspace: 'h1' })).text, /^工作副本 h1 /);
+    // 子代理用同一个进程建自己的副本。0.1 这一下会把整个进程改绑到 h1 上；现在只告诉它之后要写名字
+    const sub = await p.tool('status', { workspace: 'h1' });
+    assert.match(sub.text, /^工作副本 h1 /);
+    assert.match(sub.text, /不写 workspace 的调用算 main 的。你用 h1，之后每次调用都写 workspace:"h1"/);
+    // 主会话不写名字照常用，提交记在 main 名下，不是最后调用 status 的子代理
     fs.writeFileSync(path.join(root, 'NOTES.md'), 'n2\n');
-    const guess = await p.tool('commit', { message: '主会话记笔记', files: ['NOTES.md'] });
-    assert.equal(guess.isError, true);
-    assert.match(guess.text, /用过（main、h1），分不清这次是谁在调用。请在调用里写 workspace/);
-    const own = await p.tool('commit', { workspace: 'main', message: '主会话记笔记', files: ['NOTES.md'] });
+    const own = await p.tool('commit', { message: '主会话记笔记', files: ['NOTES.md'] });
     assert.match(own.text, /^\[main\] 已提交 v2/);
-    assert.match(fs.readFileSync(path.join(root, '.multigit', 'repo.git', 'refs', 'mg', 'v', '2'), 'utf8'), /^[0-9a-f]{40}/);
     fs.writeFileSync(path.join(root, 'work', 'h1', 'kernel.h'), TEN.replace('line2\n', 'by-h1\n'));
     assert.match((await p.tool('commit', { workspace: 'h1', message: 'h1 改第 2 行' })).text, /^\[h1\] 已提交 1 个文件（h1#1），排着等主 session 合并/);
-    const st = await p.tool('status', { workspace: 'main' });
+    const st = await p.tool('status');
+    assert.match(st.text, /^工作副本 main（主 session）/);
     assert.match(st.text, /待合并：1 个 session，1 个文件/);
-    // 主会话的提交记在 main 名下，不是最后调用 status 的子代理
-    const log = await p.tool('log', { workspace: 'main', version: 'v2' });
-    assert.match(log.text, /^\[main\] v2 {2}main /);
+    assert.match((await p.tool('log', { file: 'v2' })).text, /^\[main\] v2 {2}main /);
+    // restore 会丢改动：几个副本共用服务时不写名字不猜，免得忘了写名字的子代理冲掉主会话的
+    fs.writeFileSync(path.join(root, 'work', 'main', 'kernel.h'), 'main 没提交的改动\n');
+    const guess = await p.tool('restore');
+    assert.equal(guess.isError, true);
+    assert.match(guess.text, /在给几个工作副本用（main、h1），restore 会丢掉没提交的改动，请写上 workspace/);
+    assert.equal(fs.readFileSync(path.join(root, 'work', 'main', 'kernel.h'), 'utf8'), 'main 没提交的改动\n');
+    assert.match((await p.tool('restore', { workspace: 'main' })).text, /^\[main\] /);
+    assert.equal(fs.readFileSync(path.join(root, 'work', 'main', 'kernel.h'), 'utf8'), TEN);
   } finally {
     await p.close();
   }
@@ -376,7 +388,7 @@ test('MCP：绑定了一道题以后，写的副本名只在另一道题里有�
     assert.match((await c.tool('status', { project: 'p1' })).text, /^工作副本 s1 · 目录 p1\/work\/s1/);
     const amb = await c.tool('status', { workspace: 's2' });
     assert.equal(amb.isError, true);
-    assert.match(amb.text, /p1 里没有工作副本 s2，p2 里有。用那边的就写 project:"p2"；要在 p1 里新建就写 project:"p1"/);
+    assert.match(amb.text, /p1 里没有工作副本 s2，p2 里有。用那边的就调用 status 写 project:"p2"；要在 p1 里新建就写 project:"p1"/);
     assert.match((await c.tool('status', { workspace: 's2', project: 'p1' })).text, /^工作副本 s2 · 目录 p1\/work\/s2/);
   } finally {
     await c.close();

@@ -151,6 +151,27 @@ test('测评脚本在工作副本里留下的草稿和缓存不会被提交；�
   assert.deepEqual(s1.status().untracked, []);
 });
 
+test('编排脚本的文件已经进过版本，后来才加进 ignore：不当成被删掉，也不从主线删', () => {
+  // 真实情况：DELTA_FROM_GREEN.diff 进了两个仓库的主线，CASE_BRIEF.md 排进了 Worker 的待合并
+  const { repo } = project({ 'kernel.asc': 'k\n', 'DELTA_FROM_GREEN.diff': 'd\n' }, { lead: true });
+  const main = open(repo, undefined, 'main');
+  const s1 = open(repo);
+  write(s1, 'CASE_BRIEF.md', 'brief\n');
+  s1.commit({ message: '连说明一起提交了' });
+  repo.config.ignore = ['**/CASE_BRIEF.md', '**/DELTA_FROM_GREEN.diff'];
+  repo.saveConfig();
+  write(s1, 'kernel.asc', 'k-fast\n');
+  write(s1, 'DELTA_FROM_GREEN.diff', 'd2\n');
+  const st = s1.status();
+  assert.deepEqual([st.modified, st.added, st.queued.map((q) => q.rel)], [['kernel.asc'], [], []]);
+  const c = s1.commit({ message: '更快的 kernel' });
+  assert.deepEqual([c.files, c.skippedDeletes], [['kernel.asc'], []]);
+  assert.deepEqual(main.status().pending.map((p) => p.rel), ['kernel.asc']);
+  write(main, 'kernel.asc', 'k-main\n');
+  assert.equal(main.commit({ message: '主线改 kernel' }).kind, 'landed');
+  assert.equal(mainFile(repo, 'DELTA_FROM_GREEN.diff'), 'd\n');
+});
+
 test('mg drop：只删删了不丢东西的工作副本；删掉以后它排着的提交从待合并里消失，历史还在', () => {
   const { repo } = basic();
   const main = open(repo, undefined, 'main');

@@ -317,19 +317,15 @@ test('新增和删除文件；log、diff、restore', () => {
   const s2 = open(repo);
   write(s1, 'sub/new.h', 'new\n');
   fs.unlinkSync(s1.abs('a.h'));
-  assert.deepEqual(s1.status().untracked, ['sub/new.h']);
-  assert.deepEqual(s1.status().modified, ['a.h']);
-  // 不写文件时只提交已纳入版本的文件（删除也算），新文件报出来、不提交，像 git commit -a
-  const r0 = s1.commit({ message: '删 a' });
-  assert.equal(r0.kind, 'landed');
-  assert.deepEqual(r0.untracked, ['sub/new.h']);
-  assert.equal(mainFile(repo, 'a.h'), null);
-  assert.equal(mainFile(repo, 'sub/new.h'), null);
-  // 写明目录就把目录下的新文件也提交，像 git add 目录
-  const r = s1.commit({ message: '加 new', files: ['sub'] });
+  const st = s1.status();
+  assert.deepEqual([st.modified, st.added, st.untracked], [['a.h'], ['sub/new.h'], []]);
+  // 不写文件时提交全部改动：删除和新文件都算，Agent 不用记自己加过哪些文件
+  const r = s1.commit({ message: '删 a，加 new' });
   assert.equal(r.kind, 'landed');
+  assert.deepEqual(r.added, ['sub/new.h']);
+  assert.equal(mainFile(repo, 'a.h'), null);
   assert.equal(mainFile(repo, 'sub/new.h'), 'new\n');
-  assert.deepEqual(s1.status().untracked, []);
+  assert.deepEqual(s1.status().added, []);
   const y = s2.sync();
   assert.deepEqual(y.updated, ['a.h', 'sub/new.h']);
   assert.equal(read(s2, 'sub/new.h'), 'new\n');
@@ -337,8 +333,12 @@ test('新增和删除文件；log、diff、restore', () => {
 
   const log = s2.log({ file: 'sub/new.h' });
   assert.equal(log.entries.length, 1);
-  assert.equal(log.entries[0].version, 3);
+  assert.equal(log.entries[0].version, 2);
   assert.equal(log.entries[0].author, 's1');
+  // 文件写成版本号就看那个版本，像 git show v2
+  const v2 = s2.log({ file: 'v2' });
+  assert.equal(v2.full, true);
+  assert.deepEqual(v2.entries[0].files.sort(), ['a.h', 'sub/new.h']);
 
   write(s2, 'kernel.h', edit(TEN, 3, 'changed'));
   const d = s2.diff({ file: 'kernel.h' });
